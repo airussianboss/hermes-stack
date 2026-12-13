@@ -39,7 +39,10 @@ err()  { printf '%b\n' "  ${C_RED}ERR${C_RESET}  $*" >&2; }
 die()  { err "$*"; exit 1; }
 
 usage() {
-  if [ -f "$0" ]; then
+  # When the script is piped into bash, $0 is just "bash" — and on some Windows
+  # setups it is the bash.exe binary. Only read the header if $0 is this text
+  # script, otherwise fall back to the built-in help text.
+  if [ -f "$0" ] && [ "$(head -c 2 "$0" 2>/dev/null || true)" = "#!" ]; then
     sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
   else
     cat <<'EOF'
