@@ -26,8 +26,8 @@ curl -fsSL https://raw.githubusercontent.com/airussianboss/hermes-stack/main/ins
 irm https://raw.githubusercontent.com/airussianboss/hermes-stack/main/install.ps1 | iex
 ```
 
-> Замените `airussianboss` на свой GitHub-логин после создания репозитория.
-> Имя репозитория в примере — `hermes-stack`.
+> Команды уже указывают на этот репозиторий: [github.com/airussianboss/hermes-stack](https://github.com/airussianboss/hermes-stack).
+> Если будете форкать, замените `airussianboss` на свой логин в `README.md`, `install.sh` и `install.ps1`.
 
 Всё, ссылка на этот репозиторий — это и есть «одна ссылка». Человек открывает README,
 копирует одну команду, и установщик сам скачивает и ставит все компоненты.
@@ -133,42 +133,30 @@ source ~/.bashrc    # или ~/.zshrc
 
 ---
 
-## Как создать репозиторий и залить
+## Репозиторий
 
-Репозиторий уже инициализирован локально. Осталось создать его на GitHub.
+Готовый репозиторий: **[github.com/airussianboss/hermes-stack](https://github.com/airussianboss/hermes-stack)**.
+Ветка `main`, установщики уже залиты, команда из начала README рабочая.
 
-### Вариант A — через GitHub CLI
+### Как обновить файлы
 
 ```powershell
-winget install --id GitHub.cli -e
-gh auth login
+git clone https://github.com/airussianboss/hermes-stack.git
 cd hermes-stack
-gh repo create hermes-stack --public --source=. --remote=origin --push
-```
-
-### Вариант B — через сайт GitHub
-
-1. Создайте пустой репозиторий `hermes-stack` на https://github.com/new (без README).
-2. Выполните:
-
-```powershell
-cd hermes-stack
-git remote add origin https://github.com/airussianboss/hermes-stack.git
-git push -u origin main
-```
-
-3. Замените `airussianboss` в `README.md`, `install.ps1` и `install.sh`:
-
-```powershell
-(Get-Content README.md) -replace 'airussianboss', 'ваш-логин' | Set-Content README.md
-(Get-Content install.ps1) -replace 'airussianboss', 'ваш-логин' | Set-Content install.ps1
-(Get-Content install.sh) -replace 'airussianboss', 'ваш-логин' | Set-Content install.sh
+# ...правки...
 git add .
-git commit -m "Set repository owner"
+git commit -m "Update installers"
 git push
 ```
 
-После этого команда из начала README будет рабочей.
+`raw.githubusercontent.com` кэширует файлы около 5 минут — если после `git push`
+по ссылке всё ещё старый код, подождите или добавьте `?v=2` к URL.
+
+### Как сделать свой форк
+
+1. Нажмите **Fork** на странице репозитория.
+2. Замените `airussianboss` на свой логин в `README.md`, `install.sh` и `install.ps1`.
+3. Закоммитьте и запушьте — ваша ссылка готова.
 
 ---
 
@@ -176,9 +164,12 @@ git push
 
 ```
 hermes-stack/
-├── install.sh    # Linux / macOS / WSL2
-├── install.ps1   # Windows (PowerShell 5.1+)
-└── README.md
+├── install.sh     # Linux / macOS / WSL2
+├── install.ps1    # Windows (PowerShell 5.1+)
+├── README.md
+├── LICENSE        # MIT
+├── .gitattributes # LF для .sh, чтобы скрипт не ломался на Linux
+└── .gitignore
 ```
 
 ## Лицензия
