@@ -40,10 +40,11 @@ irm https://raw.githubusercontent.com/airussianboss/hermes-stack/main/install.ps
 2. Ставит недостающие базовые утилиты (`curl`, `git`, Python/Python venv).
 3. **OpenCode** — официальный установщик v2, затем добавляет `~/.opencode/bin` в `PATH`.
 4. **Hermes Agent** — официальный установщик в неинтерактивном режиме, добавляет `~/.local/bin` и `~/.hermes/bin` в `PATH`.
-5. **Hermes WebUI** — клонирует репозиторий в `~/hermes-webui` и запускает через `ctl.sh start`.
-6. **Tailscale** — официальный установщик на Linux, Homebrew Cask на macOS, `winget` на Windows.
-7. **Handy** — Homebrew Cask на macOS, `.deb`/`.rpm`/AppImage на Linux, `winget` на Windows.
-8. Печатает итоговую сводку и следующие шаги.
+5. **Hermes WebUI** клонирует репозиторий в `~/hermes-webui`, подготавливает зависимости штатными bootstrap-функциями upstream и запускает интерфейс на `127.0.0.1:8787`. В Windows используется собственный bootstrap с managed runtime Hermes, без автоматического перехода в WSL.
+6. **Автозапуск** настраивает фоновый gateway Hermes и WebUI после входа пользователя. Windows использует скрытые задачи Планировщика без сохранения пароля, Linux использует `systemd --user`, macOS использует `LaunchAgents`. Браузер и OpenCode автоматически не открываются.
+7. **Tailscale** — официальный установщик на Linux, Homebrew Cask на macOS, `winget` на Windows.
+8. **Handy** — Homebrew Cask на macOS, `.deb`/`.rpm`/AppImage на Linux, `winget` на Windows.
+9. Печатает итоговую сводку и следующие шаги.
 
 Установка идемпотентная: уже установленные компоненты пропускаются. Повторный запуск безопасен.
 
@@ -57,8 +58,11 @@ irm https://raw.githubusercontent.com/airussianboss/hermes-stack/main/install.ps
 # только выбранные компоненты
 curl -fsSL .../install.sh | bash -s -- --only opencode,hermes
 
-# не запускать WebUI после установки
+# не запускать Hermes/WebUI сейчас, но настроить автозапуск на следующий вход
 curl -fsSL .../install.sh | bash -s -- --no-start
+
+# не настраивать автозапуск, существующие службы не удалять
+curl -fsSL .../install.sh | bash -s -- --no-autostart
 
 # переустановить/обновить всё
 curl -fsSL .../install.sh | bash -s -- --force
@@ -76,7 +80,9 @@ curl -fsSL .../install.sh | bash -s -- --dry-run
 ```powershell
 .\install.ps1 -Only opencode,hermes
 .\install.ps1 -NoWebUI
-.\install.ps1 -SkipWebUIStart
+.\install.ps1 -SkipWebUIStart # не запускать WebUI сейчас
+.\install.ps1 -NoStart # подготовить Hermes/WebUI и автозапуск, не запускать сейчас
+.\install.ps1 -NoAutostart # не настраивать автозапуск, старые задачи оставить
 .\install.ps1 -Force
 .\install.ps1 -DryRun
 ```
@@ -112,11 +118,10 @@ source ~/.bashrc    # или ~/.zshrc
 
 ## Важные оговорки
 
-- **Windows и Hermes WebUI.** Официально bootstrap WebUI поддерживает Linux, macOS и WSL2.
-  `install.ps1` ставит WebUI в WSL, если дистрибутив уже установлен, либо пытается использовать
-  готовое Python-окружение Hermes Agent. Если ни того, ни другого нет, компонент будет помечен
-  как пропущенный: установите WSL (`wsl --install -d Ubuntu`), перезагрузитесь и запустите
-  установщик снова.
+- **Windows и Hermes WebUI.** Установщик использует нативный bootstrap с managed runtime Hermes и тот же `HERMES_HOME`, что Hermes Agent. Наличие WSL не создаёт отдельную Linux-установку. Windows-путь upstream остаётся экспериментальным. Подготовка использует актуальный managed runtime, а не `pip` внутри окружения Hermes.
+- **Автозапуск после входа, не до входа.** Компьютер должен быть включён, пользователь должен войти в систему. Сон и выключение не поддерживают работу агента. Linux требует работающий пользовательский systemd; без него используйте `--no-autostart`. WSL-службы стартуют внутри запущенного дистрибутива, Windows-вход сам по себе WSL не запускает.
+- **Повторный запуск.** `-NoStart` / `--no-start` не останавливает работающие процессы. `-NoAutostart` / `--no-autostart` не удаляет ранее созданные задачи. Нестандартный ручной запуск на том же порту может потребовать отдельного согласования, посторонние процессы не завершаются.
+- **Ключи провайдера** настраиваются отдельно через `hermes setup` и OpenCode. Выдача и автоподключение WikiVibe в эту версию не входит. Никакие ключи не включены в репозиторий или стартовые скрипты.
 - **Tailscale и Handy на Windows** ставятся в саму Windows через `winget`, а не в WSL.
 - **Handy** — GUI-приложение, поэтому в полностью «тихом» режиме могут остаться системные
   разрешения и первый запуск.
@@ -170,6 +175,41 @@ hermes-stack/
 ├── LICENSE        # MIT
 ├── .gitattributes # LF для .sh, чтобы скрипт не ломался на Linux
 └── .gitignore
+```
+
+## Проверка и управление автозапуском
+
+```bash
+python3 -m unittest discover -s tests -v
+bash -n install.sh
+```
+
+Тесты работают в изоляции с подменёнными сетевыми командами и регистрацией служб. Они проверяют реальный Bash/PowerShell и сгенерированные unit/plist, не устанавливают стек. Проверки отдельных функций не заменяют установку на чистую ОС, повторный вход и чат с настроенным провайдером.
+
+Windows хранит лаунчеры и журналы в `%LOCALAPPDATA%\hermes-stack\startup`.
+
+```powershell
+$sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+Get-ScheduledTask -TaskName "HermesStack-Gateway-$sid","HermesStack-WebUI-$sid"
+# Отключить автозапуск без остановки текущих процессов
+Disable-ScheduledTask -TaskName "HermesStack-Gateway-$sid"
+Disable-ScheduledTask -TaskName "HermesStack-WebUI-$sid"
+```
+
+Linux использует `hermes-gateway.service` и `hermes-webui.service`.
+
+```bash
+systemctl --user status hermes-gateway.service hermes-webui.service
+journalctl --user -u hermes-webui.service
+systemctl --user disable hermes-gateway.service hermes-webui.service
+```
+
+macOS использует `~/Library/LaunchAgents/ai.hermes.gateway.plist` и `ai.hermes.webui.plist`.
+
+```bash
+launchctl print "gui/$(id -u)/ai.hermes.webui"
+launchctl disable "gui/$(id -u)/ai.hermes.gateway"
+launchctl disable "gui/$(id -u)/ai.hermes.webui"
 ```
 
 ## Лицензия

@@ -4,9 +4,9 @@
     Hermes Stack installer for Windows.
 
 .DESCRIPTION
-    Installs OpenCode v2, Hermes Agent, Hermes WebUI (via WSL when available),
-    Tailscale and Handy. Safe to rerun: existing components are skipped unless
-    -Force is used.
+    Installs OpenCode v2 CLI, Hermes Agent and native Windows Hermes WebUI,
+    Tailscale and Handy. Configures hidden user-login startup for Hermes/WebUI.
+    Safe to rerun: existing components are reused unless -Force is used.
 
 .EXAMPLE
     irm https://raw.githubusercontent.com/airussianboss/hermes-stack/main/install.ps1 | iex
@@ -21,7 +21,9 @@ param(
     [switch]$SkipWebUIStart,
     [switch]$Force,
     [switch]$DryRun,
-    [switch]$NoPath
+    [switch]$NoPath,
+    [switch]$NoAutostart,
+    [switch]$NoStart
 )
 
 $ErrorActionPreference = 'Stop'
@@ -34,6 +36,11 @@ $script:RepoRaw = 'https://raw.githubusercontent.com/airussianboss/hermes-stack/
 $script:Results = New-Object System.Collections.ArrayList
 $script:Failed = 0
 $script:Wanted = @(($Only -join ',') -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+$validComponents = @('all', 'opencode', 'hermes', 'webui', 'tailscale', 'handy')
+if ($script:Wanted.Count -eq 0) { throw 'At least one component is required.' }
+foreach ($component in $script:Wanted) {
+    if ($validComponents -notcontains $component) { throw "Unknown component: $component" }
+}
 
 # ---------------------------------------------------------------------------
 # Output helpers
@@ -185,7 +192,95 @@ function Install-WingetPackage {
 }
 
 # ---------------------------------------------------------------------------
-# OpenCode v2
+# Current-user login tasks (never store a password or start a visible terminal)
+# ---------------------------------------------------------------------------
+function ConvertTo-PowerShellLiteral {
+    param([string]$Value)
+    return "'" + $Value.Replace("'", "''") + "'"
+}
+
+function Get-HermesHome {
+    if ($env:HERMES_HOME) { return [IO.Path]::GetFullPath($env:HERMES_HOME) }
+    return (Join-Path $env:LOCALAPPDATA 'hermes')
+}
+
+function Find-HermesCommand {
+    $launcher = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.exe'
+    if (Test-Path $launcher) { return $launcher }
+    $launcher = Join-Path $env:LOCALAPPDATA 'hermes\bin\hermes.cmd'
+    if (Test-Path $launcher) { return $launcher }
+    $cmd = Get-Command hermes -ErrorAction SilentlyContinue
+    if ($cmd) { return $cmd.Source }
+    throw 'Hermes launcher was not found. Install Hermes first.'
+}
+
+function Register-StackLoginTask {
+    param(
+        [string]$Name,
+        [string[]]$Command,
+        [string]$Directory,
+        [string]$DataHome,
+        [bool]$StartNow = $true,
+        [string]$StartupDirectory = (Join-Path $env:LOCALAPPDATA 'hermes-stack\startup'),
+        [string]$HealthUrl = ''
+    )
+    if ($NoAutostart) { return }
+    if ($DryRun) {
+        Write-Host "  [dry-run] register login task $Name (hidden, current user)"
+        return
+    }
+    if (-not $Command -or -not (Test-Path $Directory)) { throw "Invalid task command or directory for $Name" }
+    New-Item -ItemType Directory -Force -Path $StartupDirectory | Out-Null
+    $launcher = Join-Path $StartupDirectory "$Name.ps1"
+    $log = Join-Path $StartupDirectory "$Name.log"
+    $lines = @(
+        '$ErrorActionPreference = ''Stop''',
+        ('$env:HERMES_HOME = ' + (ConvertTo-PowerShellLiteral $DataHome)),
+        '$env:NO_PROXY = ''localhost,127.0.0.1,::1''',
+        '$env:PYTHONUNBUFFERED = ''1''',
+        ('Set-Location -LiteralPath ' + (ConvertTo-PowerShellLiteral $Directory))
+    )
+    if ($HealthUrl) {
+        $lines += '$probe = [Net.WebRequest]::Create(' + (ConvertTo-PowerShellLiteral $HealthUrl) + ')'
+        $lines += '$probe.Proxy = $null; $probe.Timeout = 2000'
+        $lines += 'try { $response = $probe.GetResponse(); $response.Close(); exit 0 } catch { }'
+    }
+    $invocation = '& ' + (($Command | ForEach-Object { ConvertTo-PowerShellLiteral $_ }) -join ' ')
+    $lines += ($invocation + ' *>> ' + (ConvertTo-PowerShellLiteral $log))
+    $lines += 'exit $LASTEXITCODE'
+    Set-Content -LiteralPath $launcher -Value ($lines -join "`r`n") -Encoding UTF8
+
+    $user = [Security.Principal.WindowsIdentity]::GetCurrent().Name
+    $action = New-ScheduledTaskAction -Execute (Join-Path $PSHOME 'powershell.exe') `
+        -Argument "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`"" `
+        -WorkingDirectory $Directory
+    $trigger = New-ScheduledTaskTrigger -AtLogOn -User $user
+    $principal = New-ScheduledTaskPrincipal -UserId $user -LogonType Interactive -RunLevel Limited
+    $settings = New-ScheduledTaskSettingsSet -MultipleInstances IgnoreNew -StartWhenAvailable `
+        -AllowStartIfOnBatteries -DontStopIfGoingOnBatteries -ExecutionTimeLimit ([TimeSpan]::Zero)
+    Register-ScheduledTask -TaskName $Name -Action $action -Trigger $trigger -Principal $principal `
+        -Settings $settings -Description 'Hermes Stack hidden startup after user login' -Force | Out-Null
+    $saved = Get-ScheduledTask -TaskName $Name -ErrorAction Stop
+    if ($saved.Actions.Arguments -ne $action.Arguments) { throw "Could not verify login task $Name" }
+    Write-Ok "Login task configured: $Name"
+    if ($StartNow) { Start-ScheduledTask -TaskName $Name }
+}
+
+function Install-HermesAutostart {
+    if ($NoAutostart) { return }
+    $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+    $name = "HermesStack-Gateway-$sid"
+    if ($DryRun) {
+        Write-Host "  [dry-run] register login task $name (Hermes gateway, hidden)"
+        return
+    }
+    $command = Find-HermesCommand
+    Register-StackLoginTask -Name $name -Command @($command, 'gateway', 'ensure', '--timeout', '60') `
+        -Directory (Split-Path $command) -DataHome (Get-HermesHome) -StartNow (-not $NoStart)
+}
+
+# ---------------------------------------------------------------------------
+# OpenCode v2 CLI
 # ---------------------------------------------------------------------------
 function Find-GitBash {
     $candidates = @(
@@ -215,6 +310,16 @@ function Install-OpenCodeViaBash {
     Add-UserPath (Join-Path $env:USERPROFILE '.opencode\bin')
 }
 
+function Assert-OpenCodeCli {
+    param([string]$Executable)
+    if ($DryRun) { return }
+    $version = & $Executable --version
+    if ($LASTEXITCODE -ne 0 -or "$version" -notmatch '(?i)(?:opencode\s+v?)?2\.') {
+        throw "OpenCode v2 CLI verification failed: $Executable"
+    }
+    Write-Ok "OpenCode CLI verified: $version"
+}
+
 function Install-OpenCode {
     $binDir = Join-Path $env:USERPROFILE '.opencode\bin'
     $exe = Join-Path $binDir 'opencode.exe'
@@ -222,6 +327,7 @@ function Install-OpenCode {
     if ((Test-Path $exe) -and -not $Force) {
         Write-Step "OpenCode already installed: $exe"
         Add-UserPath $binDir
+        Assert-OpenCodeCli $exe
         return
     }
     if ($DryRun) {
@@ -280,6 +386,7 @@ function Install-OpenCode {
     }
 
     Add-UserPath $binDir
+    Assert-OpenCodeCli $exe
 }
 
 # ---------------------------------------------------------------------------
@@ -340,106 +447,80 @@ function Ensure-Git {
 }
 
 # ---------------------------------------------------------------------------
-# Hermes WebUI
+# Hermes WebUI (native, sharing this Windows Hermes home)
 # ---------------------------------------------------------------------------
-function Get-WslDistros {
-    if (-not (Test-Command 'wsl.exe')) { return @() }
-
-    $oldUtf8 = $env:WSL_UTF8
-    $env:WSL_UTF8 = '1'
-    try {
-        $output = & wsl.exe -l -q 2>$null
-        $code = $LASTEXITCODE
-        if ($code -ne 0) { return @() }
-        return @(
-            $output |
-                ForEach-Object { "$_".Trim([char]0xFEFF, ' ', "`t", "`r") } |
-                Where-Object { $_ }
-        )
-    } catch {
-        return @()
-    } finally {
-        if ($null -eq $oldUtf8) {
-            Remove-Item Env:WSL_UTF8 -ErrorAction SilentlyContinue
-        } else {
-            $env:WSL_UTF8 = $oldUtf8
-        }
-    }
-}
-
-function Install-WebUIInWsl {
-    Write-Step "WSL found; installing Hermes WebUI inside WSL..."
-    $inner = "curl -fsSL '$script:RepoRaw/install.sh' | bash -s -- --only webui"
-    if ($SkipWebUIStart) { $inner += ' --no-start' }
-
-    if ($DryRun) {
-        Write-Host "  [dry-run] wsl.exe bash -lc `"$inner`""
-        return
-    }
-
-    & wsl.exe bash -lc $inner
-    $code = $LASTEXITCODE
-    if ($code -ne 0) { throw "WebUI installation inside WSL failed (exit $code)" }
-    Write-Ok "Hermes WebUI installed in WSL"
-    if (-not $SkipWebUIStart) {
-        Write-Ok "Open http://127.0.0.1:8787"
-    }
-}
-
-function Find-AgentPython {
-    $candidates = New-Object System.Collections.ArrayList
-    $hermesRoots = @((Join-Path $env:LOCALAPPDATA 'hermes'), (Join-Path $env:USERPROFILE '.hermes'))
-
-    foreach ($hermesRoot in $hermesRoots) {
-        foreach ($relative in @(
-            'hermes-agent\venv\Scripts\python.exe',
-            'hermes-agent\.venv\Scripts\python.exe',
-            'venv\Scripts\python.exe',
-            '.venv\Scripts\python.exe'
-        )) {
-            [void]$candidates.Add((Join-Path $hermesRoot $relative))
-        }
-        $venvs = Join-Path $hermesRoot 'venvs'
-        if (Test-Path $venvs) {
-            Get-ChildItem -Path $venvs -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-                [void]$candidates.Add((Join-Path $_.FullName 'Scripts\python.exe'))
-                [void]$candidates.Add((Join-Path $_.FullName 'venv\Scripts\python.exe'))
-            }
-        }
-    }
-
-    foreach ($candidate in $candidates) {
-        if (-not (Test-Path $candidate)) { continue }
+function Find-WebUIBootstrapPython {
+    $hermes = Find-HermesCommand
+    $composed = & $hermes pm env python
+    if ($LASTEXITCODE -eq 0) {
         try {
-            & $candidate -c "import hermes_cli" 2>$null | Out-Null
-            if ($LASTEXITCODE -eq 0) { return $candidate }
+            $paths = (($composed -join "`n") | ConvertFrom-Json).PATH -split ';'
+            foreach ($path in $paths) {
+                $candidate = Join-Path $path 'python.exe'
+                if (Test-Path $candidate) { return $candidate }
+            }
         } catch { }
     }
-    return $null
+    foreach ($name in @('python3', 'python')) {
+        $cmd = Get-Command $name -ErrorAction SilentlyContinue
+        if ($cmd) { return $cmd.Source }
+    }
+    throw 'Python for WebUI bootstrap was not found. Run hermes pm doctor.'
+}
+
+function Initialize-WebUIRuntime {
+    param([string]$Repo)
+    $python = Find-WebUIBootstrapPython
+    $tempRoot = if ($env:TMPDIR) { $env:TMPDIR } else { $env:TEMP }
+    $probe = Join-Path $tempRoot ('stack-webui-prepare-' + [Guid]::NewGuid().ToString('N') + '.py')
+    $source = @'
+import importlib.util, json, pathlib, sys
+root = pathlib.Path(sys.argv[1]).resolve()
+sys.path.insert(0, str(root))
+spec = importlib.util.spec_from_file_location('bootstrap', root / 'bootstrap.py')
+bootstrap = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bootstrap)
+agent = bootstrap.discover_agent_dir()
+if agent is None:
+    raise RuntimeError('Hermes Agent was not found. Install the hermes component first.')
+python = bootstrap.ensure_python_has_webui_deps(bootstrap.discover_launcher_python(agent), agent)
+print('STACK_RUNTIME_JSON=' + json.dumps({'python': python, 'agent': str(agent)}))
+'@
+    try {
+        Set-Content -LiteralPath $probe -Value $source -Encoding UTF8
+        $output = & $python $probe $Repo
+        if ($LASTEXITCODE -ne 0) { throw 'WebUI runtime import/dependency check failed.' }
+        $runtimeLine = @($output | Where-Object { "$_".StartsWith('STACK_RUNTIME_JSON=') }) | Select-Object -Last 1
+        if (-not $runtimeLine) { throw 'WebUI did not report its prepared runtime.' }
+        $runtime = "$runtimeLine".Substring('STACK_RUNTIME_JSON='.Length) | ConvertFrom-Json
+        if (-not (Test-Path $runtime.python) -or -not (Test-Path $runtime.agent)) {
+            throw 'WebUI runtime returned missing paths.'
+        }
+        return $runtime
+    } finally {
+        Remove-Item -LiteralPath $probe -Force -ErrorAction SilentlyContinue
+    }
+}
+
+function Test-WebUIHealth {
+    try {
+        $request = [Net.WebRequest]::Create('http://127.0.0.1:8787/health')
+        $request.Proxy = $null
+        $request.Timeout = 2000
+        $response = $request.GetResponse()
+        $response.Close()
+        return $true
+    } catch { return $false }
 }
 
 function Install-NativeWebUI {
-    $agentPython = Find-AgentPython
-    if (-not $agentPython) { return $false }
-
-    $repo = Join-Path $env:USERPROFILE 'hermes-webui'
-    if ($DryRun) {
-        Write-Host "  [dry-run] clone or update $repo"
-        Write-Host "  [dry-run] $agentPython -m pip install -r $repo\requirements.txt"
-        if ($SkipWebUIStart) {
-            Write-Host "  [dry-run] install WebUI without starting it"
-        } else {
-            Write-Host "  [dry-run] start WebUI from $repo\start.ps1"
-        }
-        return $true
-    }
-
+    $repo = if ($env:HERMES_WEBUI_DIR) { [IO.Path]::GetFullPath($env:HERMES_WEBUI_DIR) } else { Join-Path $env:USERPROFILE 'hermes-webui' }
     Ensure-Git
-
-    if (Test-Path (Join-Path $repo '.git')) {        Write-Step "Using existing checkout: $repo"
+    if (Test-Path (Join-Path $repo '.git')) {
+        Write-Step "Using existing checkout: $repo"
         if ($Force) {
             & git -c http.version=HTTP/1.1 -C $repo pull --ff-only
-            if ($LASTEXITCODE -ne 0) { Write-Warn "git pull failed; using existing checkout" }
+            if ($LASTEXITCODE -ne 0) { throw 'WebUI git pull failed; existing checkout was preserved.' }
         }
     } else {
         Write-Step "Cloning Hermes WebUI to $repo..."
@@ -447,67 +528,85 @@ function Install-NativeWebUI {
         $env:GIT_TERMINAL_PROMPT = '0'
         try {
             & git -c http.version=HTTP/1.1 clone --depth 1 https://github.com/nesquena/hermes-webui.git $repo
-            if ($LASTEXITCODE -ne 0) { throw "git clone failed" }
+            if ($LASTEXITCODE -ne 0) { throw 'WebUI git clone failed.' }
         } finally {
-            if ($null -eq $oldPrompt) {
-                Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue
-            } else {
-                $env:GIT_TERMINAL_PROMPT = $oldPrompt
-            }
+            if ($null -eq $oldPrompt) { Remove-Item Env:GIT_TERMINAL_PROMPT -ErrorAction SilentlyContinue }
+            else { $env:GIT_TERMINAL_PROMPT = $oldPrompt }
         }
     }
-
-    Write-Step "Installing WebUI Python dependencies into the Hermes environment..."
-    & $agentPython -m pip install --disable-pip-version-check -q -r (Join-Path $repo 'requirements.txt')
-    if ($LASTEXITCODE -ne 0) { throw "pip install failed" }
-
-    $launcher = Join-Path $repo 'start-hermes-webui.cmd'
-    $content = "@echo off`r`nset `"HERMES_WEBUI_PYTHON=$agentPython`"`r`npowershell.exe -NoProfile -ExecutionPolicy Bypass -File `"%~dp0start.ps1`" %*`r`n"
-    Set-Content -Path $launcher -Value $content -Encoding ASCII
-
-    if (-not $SkipWebUIStart) {
-        Write-Step "Starting WebUI..."
-        $log = Join-Path (Join-Path $env:LOCALAPPDATA 'hermes') 'webui.log'
-        Start-Process -FilePath 'cmd.exe' -ArgumentList @('/c', "`"$launcher`"") `
-            -WindowStyle Hidden -RedirectStandardOutput $log -RedirectStandardError "$log.err"
-
+    if (-not (Test-Path (Join-Path $repo 'start.ps1'))) { throw 'The WebUI checkout has no native start.ps1. Update it with -Force.' }
+    Write-Step 'Preparing WebUI runtime with upstream bootstrap helpers (no pip into Hermes)...'
+    $runtime = Initialize-WebUIRuntime $repo
+    $startup = Join-Path $env:LOCALAPPDATA 'hermes-stack\startup'
+    New-Item -ItemType Directory -Force -Path $startup | Out-Null
+    $bootstrap = Join-Path $startup 'stack-webui.py'
+    $bootstrapCode = @'
+import os, pathlib, runpy, sys
+agent = pathlib.Path(os.environ['HERMES_WEBUI_AGENT_DIR'])
+sys.path.insert(0, str(agent))
+import hermes_bootstrap
+if '--check' in sys.argv:
+    from run_agent import AIAgent
+    import yaml, cryptography
+    print('STACK_WEBUI_RUNTIME_OK')
+else:
+    root = pathlib.Path(sys.argv[1]).resolve()
+    sys.path.insert(0, str(root))
+    sys.argv = [str(root / 'server.py')]
+    runpy.run_path(sys.argv[0], run_name='__main__')
+'@
+    Set-Content -LiteralPath $bootstrap -Value $bootstrapCode -Encoding UTF8
+    $launcher = Join-Path $startup 'start-hermes-webui.ps1'
+    $lines = @(
+        '$ErrorActionPreference = ''Stop''',
+        ('$env:HERMES_HOME = ' + (ConvertTo-PowerShellLiteral (Get-HermesHome))),
+        ('$env:HERMES_WEBUI_PYTHON = ' + (ConvertTo-PowerShellLiteral $runtime.python)),
+        ('$env:HERMES_WEBUI_AGENT_DIR = ' + (ConvertTo-PowerShellLiteral $runtime.agent)),
+        '$env:HERMES_WEBUI_HOST = ''127.0.0.1''',
+        '$env:HERMES_WEBUI_PORT = ''8787''',
+        '$env:HERMES_WEBUI_AUTO_INSTALL = ''0''',
+        '$env:NO_PROXY = ''localhost,127.0.0.1,::1''',
+        '$probe = [Net.WebRequest]::Create(''http://127.0.0.1:8787/health''); $probe.Proxy = $null; $probe.Timeout = 2000',
+        'try { $response = $probe.GetResponse(); $response.Close(); exit 0 } catch { }',
+        ('& ' + (ConvertTo-PowerShellLiteral (Find-WebUIBootstrapPython)) + " '-I' " + (ConvertTo-PowerShellLiteral $bootstrap) + ' ' + (ConvertTo-PowerShellLiteral $repo)),
+        'exit $LASTEXITCODE'
+    )
+    Set-Content -LiteralPath $launcher -Value ($lines -join "`r`n") -Encoding UTF8
+    $startNow = -not ($NoStart -or $SkipWebUIStart)
+    if (-not $NoAutostart) {
+        $sid = [Security.Principal.WindowsIdentity]::GetCurrent().User.Value
+        Register-StackLoginTask -Name "HermesStack-WebUI-$sid" -Command @(
+            (Join-Path $PSHOME 'powershell.exe'), '-NoProfile', '-NonInteractive', '-WindowStyle', 'Hidden', '-ExecutionPolicy', 'Bypass', '-File', $launcher
+        ) -Directory $repo -DataHome (Get-HermesHome) -StartNow $startNow
+    } elseif ($startNow -and -not (Test-WebUIHealth)) {
+        Start-Process -FilePath (Join-Path $PSHOME 'powershell.exe') `
+            -ArgumentList "-NoProfile -NonInteractive -WindowStyle Hidden -ExecutionPolicy Bypass -File `"$launcher`"" `
+            -WorkingDirectory $repo -WindowStyle Hidden `
+            -RedirectStandardOutput (Join-Path $startup 'webui.log') -RedirectStandardError (Join-Path $startup 'webui.err.log') | Out-Null
+    }
+    if ($startNow) {
         $healthy = $false
-        for ($i = 0; $i -lt 30; $i++) {
-            try {
-                Invoke-WebRequest -Uri 'http://127.0.0.1:8787/health' -UseBasicParsing -TimeoutSec 2 | Out-Null
-                $healthy = $true
-                break
-            } catch {
-                Start-Sleep -Seconds 1
-            }
+        for ($i = 0; $i -lt 45; $i++) {
+            if (Test-WebUIHealth) { $healthy = $true; break }
+            Start-Sleep -Seconds 1
         }
-        if ($healthy) {
-            Write-Ok "WebUI is running: http://127.0.0.1:8787"
-        } else {
-            Write-Warn "WebUI did not answer /health within 30s. Log: $log"
-        }
+        if (-not $healthy) { throw "WebUI did not become healthy. Check logs in $startup" }
+        Write-Ok 'WebUI is running: http://127.0.0.1:8787'
     } else {
-        Write-Step "WebUI installed (not started): $launcher"
+        Write-Step "WebUI prepared, not started: $launcher"
     }
     return $true
 }
 
 function Install-WebUI {
-    if ($NoWebUI) {
-        Write-Step "WebUI skipped (-NoWebUI)"
+    if ($NoWebUI) { Write-Step 'WebUI skipped (-NoWebUI)'; return }
+    if ($DryRun) {
+        Write-Host '  [dry-run] prepare native Hermes WebUI with upstream runtime checks'
+        if (-not $NoAutostart) { Write-Host '  [dry-run] register login task for Hermes WebUI (hidden)' }
         return
     }
-
-    $distros = @(Get-WslDistros)
-    if ($distros.Count -gt 0) {
-        Install-WebUIInWsl
-        return
-    }
-
-    Write-Warn "No WSL distribution found."
     if (Install-NativeWebUI) { return }
-
-    throw "Hermes WebUI officially requires Linux, macOS or WSL2 on Windows. Run 'wsl --install -d Ubuntu', reboot, then rerun this installer (or use -NoWebUI)."
+    throw 'Native Hermes WebUI installation failed.'
 }
 
 # ---------------------------------------------------------------------------
@@ -598,7 +697,7 @@ if (-not (Test-Admin)) {
 Write-Host ""
 
 if (Test-Wants 'opencode')  { Invoke-Component -Name 'OpenCode'     -Action { Install-OpenCode } }
-if (Test-Wants 'hermes')    { Invoke-Component -Name 'Hermes Agent' -Action { Install-Hermes } }
+if (Test-Wants 'hermes')    { Invoke-Component -Name 'Hermes Agent' -Action { Install-Hermes; Install-HermesAutostart } }
 if (Test-Wants 'webui')     { Invoke-Component -Name 'Hermes WebUI' -Action { Install-WebUI } }
 if (Test-Wants 'tailscale') { Invoke-Component -Name 'Tailscale'    -Action { Install-Tailscale } }
 if (Test-Wants 'handy')     { Invoke-Component -Name 'Handy'        -Action { Install-Handy } }

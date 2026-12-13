@@ -7,7 +7,8 @@
 #
 # Options:
 #   --only LIST    Comma-separated: opencode,hermes,webui,tailscale,handy,all (default: all)
-#   --no-start     Install Hermes WebUI but do not start it
+#   --no-start     Configure login autostart, but do not start Hermes or WebUI now
+#   --no-autostart Do not configure login autostart
 #   --force        Reinstall / update components even if already present
 #   --dry-run      Print commands without executing them
 #   -y, --yes      Assume yes for package managers (currently the default)
@@ -43,14 +44,15 @@ usage() {
   # setups it is the bash.exe binary. Only read the header if $0 is this text
   # script, otherwise fall back to the built-in help text.
   if [ -f "$0" ] && [ "$(head -c 2 "$0" 2>/dev/null || true)" = "#!" ]; then
-    sed -n '2,14p' "$0" | sed 's/^# \{0,1\}//'
+    sed -n '2,15p' "$0" | sed 's/^# \{0,1\}//'
   else
     cat <<'EOF'
 Hermes Stack installer for Linux, macOS and WSL2.
 
 Options:
   --only LIST    Comma-separated: opencode,hermes,webui,tailscale,handy,all (default: all)
-  --no-start     Install Hermes WebUI but do not start it
+  --no-start     Configure login autostart, but do not start Hermes or WebUI now
+  --no-autostart Do not configure login autostart (existing services are unchanged)
   --force        Reinstall / update components even if already present
   --dry-run      Print commands without executing them
   -y, --yes      Assume yes for package managers
@@ -61,6 +63,7 @@ EOF
 
 ONLY="all"
 START_WEBUI=1
+AUTOSTART=1
 FORCE=0
 DRY_RUN=0
 ASSUME_YES=1
@@ -74,6 +77,10 @@ while [ $# -gt 0 ]; do
       ;;
     --no-start)
       START_WEBUI=0
+      shift
+      ;;
+    --no-autostart)
+      AUTOSTART=0
       shift
       ;;
     --force)
@@ -95,6 +102,18 @@ while [ $# -gt 0 ]; do
     *)
       die "Unknown option: $1 (try --help)"
       ;;
+  esac
+done
+
+case "$ONLY" in
+  ''|,*|*,|*,,*) die "Invalid --only list: $ONLY" ;;
+esac
+IFS=',' read -r -a components <<<"$ONLY"
+for component in "${components[@]}"; do
+  case "$component" in
+    opencode|hermes|webui|tailscale|handy) ;;
+    all) [ "$ONLY" = all ] || die "--only all cannot be combined with other components" ;;
+    *) die "Unknown --only component: $component" ;;
   esac
 done
 
@@ -271,20 +290,133 @@ install_opencode() {
   if [ -x "$bin" ] && [ "$FORCE" != "1" ]; then
     ok "OpenCode already installed: $bin"
     add_path "$HOME/.opencode/bin"
+    "$bin" --version || return 1
     return 0
   fi
 
   log "Installing OpenCode v2..."
-  run bash -c 'curl -fsSL https://opencode.ai/v2/install | bash' || return 1
+  run bash -o pipefail -c 'curl -fsSL https://opencode.ai/v2/install | bash' || return 1
   add_path "$HOME/.opencode/bin"
   if [ -x "$bin" ]; then
     ok "OpenCode installed: $bin"
+    "$bin" --version || return 1
   elif have opencode; then
     ok "OpenCode installed: $(command -v opencode)"
+    opencode --version || return 1
   else
     err "OpenCode binary not found after installation"
     return 1
   fi
+}
+
+# ---------------------------------------------------------------------------
+# Login services (never system services or linger)
+# ---------------------------------------------------------------------------
+find_hermes() {
+  local candidate
+  for candidate in "$HOME/.local/bin/hermes" "$HOME/.hermes/bin/hermes"; do
+    if [ -x "$candidate" ]; then printf '%s\n' "$candidate"; return 0; fi
+  done
+  command -v hermes
+}
+
+# systemd expands percent specifiers and ExecStart dollar variables even in quotes.
+systemd_argument() {
+  local value="$1"
+  value="${value//\\/\\\\}"
+  value="${value//\"/\\\"}"
+  value="${value//%/%%}"
+  value="${value//\$/\$\$}"
+  printf '"%s"' "$value"
+}
+
+configure_login_service() {
+  local name="$1" launcher="$2"
+  shift 2
+  [ "$AUTOSTART" = "1" ] || return 0
+  local data="${XDG_DATA_HOME:-$HOME/.local/share}/hermes-stack"
+  local wrapper="$data/$name.sh"
+  local config="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  if [ "$DRY_RUN" = "1" ]; then
+    log "[dry-run] Configure $name login autostart ($OS), start now: $START_WEBUI"
+    return 0
+  fi
+  if [ "$OS" = "linux" ]; then
+    have systemctl && systemctl --user show-environment >/dev/null 2>&1 || {
+    err "A running systemd user manager is required for login autostart. Use --no-autostart to opt out."
+    return 1
+    }
+  fi
+  mkdir -p "$data" "$config" || return 1
+  {
+    printf '#!/usr/bin/env bash\nset -euo pipefail\n'
+    printf 'export PATH=%q\n' "$(dirname "$launcher"):$HOME/.local/bin:$HOME/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
+    printf 'export HERMES_HOME=%q\n' "${HERMES_HOME:-$HOME/.hermes}"
+    printf 'cd %q\n' "$HOME"
+    printf 'exec %q' "$launcher"
+    printf ' %q' "$@"
+    printf '\n'
+  } >"$wrapper" || return 1
+  chmod 700 "$wrapper" || return 1
+  if [ "$OS" = "macos" ]; then
+    configure_launch_agent "$name" "$wrapper" "$data"
+    return $?
+  fi
+  {
+    printf '[Unit]\nDescription=Hermes Stack %s (login)\n\n[Service]\nType=simple\n' "$name"
+    printf 'ExecStart=/bin/bash %s\n' "$(systemd_argument "$wrapper")"
+    printf 'Restart=on-failure\nRestartSec=5\n\n[Install]\nWantedBy=default.target\n'
+  } >"$config/$name.service" || return 1
+  systemctl --user daemon-reload || return 1
+  systemctl --user enable "$name.service" || return 1
+  systemctl --user is-enabled --quiet "$name.service" || return 1
+  if [ "$START_WEBUI" = "1" ]; then
+    if ! systemctl --user is-active --quiet "$name.service"; then
+      systemctl --user start "$name.service" || return 1
+    fi
+    systemctl --user is-active --quiet "$name.service" || return 1
+  fi
+  ok "$name login autostart configured"
+}
+
+configure_launch_agent() {
+  local name="$1" wrapper="$2" data="$3"
+  local label="ai.hermes.${name#hermes-}"
+  # Match Hermes's standard gateway label so a rerun does not create a sibling.
+  [ "$name" != hermes-gateway ] || label=ai.hermes.gateway
+  local agents="$HOME/Library/LaunchAgents"
+  local plist="$agents/$label.plist"
+  mkdir -p "$agents" "$data/logs" || return 1
+  python3 - "$plist" "$label" "$wrapper" "$data/logs/$name.log" <<'PY' || return 1
+import plistlib, sys
+with open(sys.argv[1], "wb") as stream:
+    plistlib.dump({
+        "Label": sys.argv[2],
+        "ProgramArguments": ["/bin/bash", sys.argv[3]],
+        "RunAtLoad": True,
+        "KeepAlive": {"SuccessfulExit": False},
+        "ThrottleInterval": 5,
+        "StandardOutPath": sys.argv[4],
+        "StandardErrorPath": sys.argv[4],
+    }, stream)
+PY
+  chmod 600 "$plist" || return 1
+  if [ "$START_WEBUI" = "1" ]; then
+    local domain="gui/$(id -u)"
+    launchctl enable "$domain/$label" || return 1
+    if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
+      launchctl bootstrap "$domain" "$plist" || return 1
+    fi
+    launchctl print "$domain/$label" >/dev/null || return 1
+  fi
+  ok "$name login LaunchAgent configured"
+}
+
+finish_hermes() {
+  local launcher
+  launcher="$(find_hermes)" || { err "hermes launcher not found"; return 1; }
+  "$launcher" --version || return 1
+  configure_login_service hermes-gateway "$launcher" gateway run
 }
 
 # ---------------------------------------------------------------------------
@@ -296,11 +428,12 @@ install_hermes() {
     ok "Hermes Agent already installed"
     add_path "$HOME/.local/bin"
     add_path "$HOME/.hermes/bin"
-    return 0
+    finish_hermes
+    return $?
   fi
 
   log "Installing Hermes Agent (non-interactive)..."
-  run bash -c 'curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash -s -- --non-interactive' || return 1
+  run bash -o pipefail -c 'curl -fsSL https://raw.githubusercontent.com/NousResearch/hermes-agent/main/scripts/install.sh | bash -s -- --non-interactive' || return 1
   add_path "$HOME/.local/bin"
   add_path "$HOME/.hermes/bin"
 
@@ -310,6 +443,7 @@ install_hermes() {
     err "hermes command not found after installation"
     return 1
   fi
+  finish_hermes
 }
 
 # ---------------------------------------------------------------------------
@@ -328,36 +462,36 @@ install_webui() {
     GIT_TERMINAL_PROMPT=0 run git -c http.version=HTTP/1.1 clone --depth 1 https://github.com/nesquena/hermes-webui.git "$dir" || return 1
   fi
 
-  [ -f "$dir/ctl.sh" ] || { err "ctl.sh not found in $dir"; return 1; }
-
-  if [ "$START_WEBUI" != "1" ]; then
-    ok "WebUI installed (not started): cd $dir && ./ctl.sh start"
-    return 0
+  [ -f "$dir/bootstrap.py" ] || { err "bootstrap.py not found in $dir"; return 1; }
+  prepare_webui "$dir" || return 1
+  local python
+  python="$(command -v python3)" || return 1
+  if [ "$AUTOSTART" = "1" ]; then
+    configure_login_service hermes-webui "$python" "$dir/bootstrap.py" 8787 \
+      --host 127.0.0.1 --foreground --no-browser --skip-agent-install || return 1
+  elif [ "$START_WEBUI" = "1" ]; then
+    run "$python" "$dir/bootstrap.py" 8787 --host 127.0.0.1 --no-browser --skip-agent-install || return 1
   fi
+  ok "WebUI installed; start now: $START_WEBUI; login autostart: $AUTOSTART"
+}
 
-  if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/dev/null 2>&1; then
-    ok "WebUI is already running: http://127.0.0.1:8787"
-    return 0
-  fi
-
-  log "Starting Hermes WebUI..."
-  if ! ( cd "$dir" && run bash ./ctl.sh start </dev/null ); then
-    err "WebUI installed but failed to start. Run: cd $dir && ./ctl.sh start"
-    return 1
-  fi
-
-  local i=0
-  while [ "$i" -lt 30 ]; do
-    if curl -fsS --max-time 2 http://127.0.0.1:8787/health >/dev/null 2>&1; then
-      ok "WebUI is running: http://127.0.0.1:8787"
-      return 0
-    fi
-    i=$((i + 1))
-    sleep 1
-  done
-
-  warn "WebUI started, but /health did not answer within 30s. Check: $dir/ctl.sh status"
-  return 0
+prepare_webui() {
+  local dir="$1"
+  log "Preparing WebUI dependencies without launching a server..."
+  # Upstream has no install-only CLI. Reuse its current bootstrap helpers rather
+  # than guessing a venv path or starting a temporary/detached server.
+  python3 - --prepare-webui "$dir" <<'PY'
+import importlib.util, pathlib, sys
+root = pathlib.Path(sys.argv[2]).resolve()
+sys.path.insert(0, str(root))
+spec = importlib.util.spec_from_file_location("bootstrap", root / "bootstrap.py")
+bootstrap = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(bootstrap)
+agent_dir = bootstrap.discover_agent_dir()
+if not agent_dir and not bootstrap.hermes_command_exists():
+    raise RuntimeError("Hermes Agent is required. Rerun with --only hermes,webui.")
+bootstrap.ensure_python_has_webui_deps(bootstrap.discover_launcher_python(agent_dir), agent_dir)
+PY
 }
 
 # ---------------------------------------------------------------------------
@@ -386,7 +520,7 @@ install_tailscale() {
     err "Tailscale installation needs root (sudo not found). Rerun as root."
     return 1
   fi
-  run_root bash -c 'curl -fsSL https://tailscale.com/install.sh | sh' || return 1
+  run_root bash -o pipefail -c 'curl -fsSL https://tailscale.com/install.sh | sh' || return 1
   ok "Tailscale installed"
 }
 
@@ -475,6 +609,22 @@ log "Hermes Stack installer"
 printf '    OS: %s/%s' "$OS" "$ARCH"
 [ "$IS_WSL" = "1" ] && printf ' (WSL)'
 printf '\n    Components: %s\n\n' "$ONLY"
+
+if [ "$DRY_RUN" = "1" ]; then
+  log "[dry-run] No files, downloads, packages, or services will be changed."
+  wants opencode && log "[dry-run] Install/reuse OpenCode via https://opencode.ai/v2/install; verify opencode --version"
+  wants hermes && log "[dry-run] Install/reuse official Hermes launcher; verify hermes --version"
+  wants webui && log "[dry-run] Clone/update nesquena/hermes-webui; prepare bootstrap dependencies (no temporary server)"
+  wants tailscale && log "[dry-run] Install/reuse Tailscale"
+  wants handy && log "[dry-run] Resolve and install/reuse Handy release"
+  if [ "$AUTOSTART" = "1" ]; then
+    wants hermes && log "[dry-run] Configure $OS login service for Hermes gateway; start now: $START_WEBUI"
+    wants webui && log "[dry-run] Configure $OS login service for foreground WebUI on 127.0.0.1:8787; start now: $START_WEBUI"
+  else
+    log "[dry-run] Login autostart disabled; existing services unchanged"
+  fi
+  exit 0
+fi
 
 install_base || die "Could not prepare base utilities"
 
