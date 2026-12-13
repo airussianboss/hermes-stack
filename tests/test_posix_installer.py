@@ -201,6 +201,35 @@ class PosixInstallerTests(unittest.TestCase):
         self.assertFalse(self.calls("launchctl"))
         self.assertFalse(self.calls("systemctl"))
 
+    def test_existing_linux_gateway_unit_and_wrapper_are_preserved(self):
+        self.installed_hermes()
+        unit = self.home / '.config/systemd/user/hermes-gateway.service'
+        wrapper = self.home / '.local/share/hermes-stack/hermes-gateway.sh'
+        unit.parent.mkdir(parents=True)
+        wrapper.parent.mkdir(parents=True)
+        unit.write_text('[Service]\nEnvironment=KEEP_ME=1\nExecStart=/custom/hermes gateway run\n')
+        wrapper.write_text('#!/bin/bash\n# user wrapper must survive\n')
+        before = (unit.read_bytes(), wrapper.read_bytes())
+        self.assert_success(self.run_installer('--only', 'hermes', '--no-start'))
+        self.assertEqual((unit.read_bytes(), wrapper.read_bytes()), before)
+        self.assertFalse(any('daemon-reload' in row for row in self.calls('systemctl')))
+
+    def test_existing_macos_gateway_plist_and_wrapper_are_preserved(self):
+        self.env['FAKE_OS'] = 'Darwin'
+        self.installed_hermes()
+        plist = self.home / 'Library/LaunchAgents/ai.hermes.gateway.plist'
+        plist.parent.mkdir(parents=True)
+        original = plistlib.dumps({'Label': 'ai.hermes.gateway', 'ProgramArguments': ['/custom/hermes'], 'EnvironmentVariables': {'KEEP_ME': '1'}})
+        plist.write_bytes(original)
+        wrapper = self.home / '.local/share/hermes-stack/hermes-gateway.sh'
+        wrapper.parent.mkdir(parents=True)
+        wrapper.write_text('# preserve this wrapper\n')
+        before = wrapper.read_bytes()
+        self.assert_success(self.run_installer('--only', 'hermes', '--no-start'))
+        self.assertEqual(plist.read_bytes(), original)
+        self.assertEqual(wrapper.read_bytes(), before)
+        self.assertFalse(self.calls('launchctl'))
+
     def test_autostart_opt_out_leaves_services_untouched(self):
         self.installed_hermes()
         result = self.run_installer("--only", "hermes", "--no-autostart", "--no-start")
@@ -214,6 +243,29 @@ class PosixInstallerTests(unittest.TestCase):
         self.write_executable(self.home / '.opencode/bin/opencode', FAKE_COMMAND)
         self.assert_success(self.run_installer('--only', 'opencode', '--no-autostart'))
         self.assertTrue(any('--version' in row for row in self.calls('opencode')))
+
+    def test_manual_webui_is_not_competed_with_by_a_new_service(self):
+        self.installed_webui()
+        self.env['FAKE_CURL_STATUS'] = '0'
+        self.assert_success(self.run_installer('--only', 'webui'))
+        self.assertTrue(self.calls('curl'))
+        self.assertFalse(any('start' in row for row in self.calls('systemctl')))
+        self.assertTrue((self.home / '.config/systemd/user/hermes-webui.service').exists())
+        wrapper = self.home / '.local/share/hermes-stack/hermes-webui.sh'
+        assert BASH is not None
+        result = subprocess.run([BASH, wrapper.as_posix()], env=self.env,
+                                capture_output=True, text=True, timeout=10)
+        self.assert_success(result)
+        self.assertFalse(any('--foreground' in row for row in self.calls('python3')))
+
+    def test_manual_macos_webui_defers_launchagent_bootstrap(self):
+        self.env['FAKE_OS'] = 'Darwin'
+        self.env['FAKE_CURL_STATUS'] = '0'
+        self.installed_webui()
+        self.assert_success(self.run_installer('--only', 'webui'))
+        self.assertTrue((self.home / 'Library/LaunchAgents/ai.hermes.webui.plist').exists())
+        self.assertFalse(self.calls('launchctl'))
+        self.assertTrue(self.calls('curl'))
 
     def test_webui_no_start_prepares_dependencies_and_schedules_foreground(self):
         directory = self.installed_webui()

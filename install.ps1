@@ -275,7 +275,8 @@ function Install-HermesAutostart {
         return
     }
     $command = Find-HermesCommand
-    Register-StackLoginTask -Name $name -Command @($command, 'gateway', 'ensure', '--timeout', '60') `
+    # Bare run leaves existing owners untouched; ensure can replace a legacy runtime.
+    Register-StackLoginTask -Name $name -Command @($command, 'gateway', 'run') `
         -Directory (Split-Path $command) -DataHome (Get-HermesHome) -StartNow (-not $NoStart)
 }
 

@@ -70,7 +70,7 @@ $global:SavedTask = $null
 function Register-ScheduledTask {{ param($TaskName,$Action,$Trigger,$Principal,$Settings,$Description,[switch]$Force) $global:SavedTask = @{{ name=$TaskName; exe=$Action.Execute; args=$Action.Arguments; user=$Principal.UserId; logon=[string]$Principal.LogonType; limit=$Settings.ExecutionTimeLimit; multiple=[string]$Settings.MultipleInstances; workingDirectory=$Action.WorkingDirectory }} }}
 function Start-ScheduledTask {{ throw 'UNEXPECTED_TASK_START' }}
 function Get-ScheduledTask {{ param($TaskName,$ErrorAction) [pscustomobject]@{{ Actions = [pscustomobject]@{{ Arguments = $global:SavedTask.args }} }} }}
-Register-StackLoginTask -Name 'HermesStack-Test' -Command @('C:/Program Files/Test/hermes.exe','gateway','ensure','--timeout','60') -Directory '{escaped}' -DataHome '{escaped}' -StartNow $false -StartupDirectory '{escaped}'
+Register-StackLoginTask -Name 'HermesStack-Test' -Command @('C:/Program Files/Test/hermes.exe','gateway','run') -Directory '{escaped}' -DataHome '{escaped}' -StartNow $false -StartupDirectory '{escaped}'
 $global:SavedTask | ConvertTo-Json -Compress
 """)
             self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
@@ -93,6 +93,27 @@ $global:SavedTask | ConvertTo-Json -Compress
         result = self.invoke("-Only hermes -DryRun -NoAutostart")
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         self.assertNotIn("register login task", result.stdout)
+
+    def test_gateway_autostart_never_requests_owner_replacement(self):
+        for no_start in (False, True):
+            with self.subTest(no_start=no_start):
+                result = self.powershell(self.load_functions() + f"""
+$NoAutostart = $false; $DryRun = $false; $NoStart = ${str(no_start).lower()}
+function Find-HermesCommand {{ return 'C:/Program Files/Hermes/hermes.exe' }}
+function Get-HermesHome {{ return 'C:/Hermes Data' }}
+function Register-StackLoginTask {{
+    param($Name, [string[]]$Command, $Directory, $DataHome, [bool]$StartNow)
+    @{{ command=$Command; directory=$Directory; home=$DataHome; startNow=$StartNow }} | ConvertTo-Json -Compress
+}}
+Install-HermesAutostart
+""")
+                self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+                task = json.loads(result.stdout.strip())
+                # ensure may stop legacy owners; bare run refuses them without --replace.
+                self.assertEqual(task["command"], ["C:/Program Files/Hermes/hermes.exe", "gateway", "run"])
+                self.assertEqual(task["directory"].replace("\\", "/"), "C:/Program Files/Hermes")
+                self.assertEqual(task["home"], "C:/Hermes Data")
+                self.assertEqual(task["startNow"], not no_start)
 
     def test_gateway_dry_run_describes_login_registration(self):
         result = self.invoke("-Only hermes -DryRun")

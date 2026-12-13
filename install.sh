@@ -337,9 +337,22 @@ configure_login_service() {
   local data="${XDG_DATA_HOME:-$HOME/.local/share}/hermes-stack"
   local wrapper="$data/$name.sh"
   local config="${XDG_CONFIG_HOME:-$HOME/.config}/systemd/user"
+  local start_now="$START_WEBUI"
   if [ "$DRY_RUN" = "1" ]; then
     log "[dry-run] Configure $name login autostart ($OS), start now: $START_WEBUI"
     return 0
+  fi
+  if [ "$OS" = "linux" ] && [ -e "$config/$name.service" ]; then
+    ok "Existing $name service preserved; its settings and startup policy are unchanged"
+    return 0
+  fi
+  if [ "$OS" = "macos" ] && [ -e "$HOME/Library/LaunchAgents/ai.hermes.${name#hermes-}.plist" ]; then
+    ok "Existing $name LaunchAgent preserved; its settings and startup policy are unchanged"
+    return 0
+  fi
+  if [ -e "$wrapper" ]; then
+    err "Existing launcher without a matching service preserved: $wrapper. Review it before enabling autostart."
+    return 1
   fi
   if [ "$OS" = "linux" ]; then
     have systemctl && systemctl --user show-environment >/dev/null 2>&1 || {
@@ -347,19 +360,27 @@ configure_login_service() {
     return 1
     }
   fi
+  if [ "$name" = hermes-webui ] && [ "$start_now" = "1" ] &&
+     curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8787/health >/dev/null 2>&1; then
+    start_now=0
+    ok "WebUI already running; configure next-login startup without launching a second server"
+  fi
   mkdir -p "$data" "$config" || return 1
   {
     printf '#!/usr/bin/env bash\nset -euo pipefail\n'
     printf 'export PATH=%q\n' "$(dirname "$launcher"):$HOME/.local/bin:$HOME/.hermes/bin:/usr/local/bin:/usr/bin:/bin"
     printf 'export HERMES_HOME=%q\n' "${HERMES_HOME:-$HOME/.hermes}"
     printf 'cd %q\n' "$HOME"
+    if [ "$name" = hermes-webui ]; then
+      printf "if curl --noproxy '*' -fsS --max-time 2 http://127.0.0.1:8787/health >/dev/null 2>&1; then exit 0; fi\n"
+    fi
     printf 'exec %q' "$launcher"
     printf ' %q' "$@"
     printf '\n'
   } >"$wrapper" || return 1
   chmod 700 "$wrapper" || return 1
   if [ "$OS" = "macos" ]; then
-    configure_launch_agent "$name" "$wrapper" "$data"
+    configure_launch_agent "$name" "$wrapper" "$data" "$start_now"
     return $?
   fi
   {
@@ -370,7 +391,7 @@ configure_login_service() {
   systemctl --user daemon-reload || return 1
   systemctl --user enable "$name.service" || return 1
   systemctl --user is-enabled --quiet "$name.service" || return 1
-  if [ "$START_WEBUI" = "1" ]; then
+  if [ "$start_now" = "1" ]; then
     if ! systemctl --user is-active --quiet "$name.service"; then
       systemctl --user start "$name.service" || return 1
     fi
@@ -380,7 +401,7 @@ configure_login_service() {
 }
 
 configure_launch_agent() {
-  local name="$1" wrapper="$2" data="$3"
+  local name="$1" wrapper="$2" data="$3" start_now="${4:-$START_WEBUI}"
   local label="ai.hermes.${name#hermes-}"
   # Match Hermes's standard gateway label so a rerun does not create a sibling.
   [ "$name" != hermes-gateway ] || label=ai.hermes.gateway
@@ -401,7 +422,7 @@ with open(sys.argv[1], "wb") as stream:
     }, stream)
 PY
   chmod 600 "$plist" || return 1
-  if [ "$START_WEBUI" = "1" ]; then
+  if [ "$start_now" = "1" ]; then
     local domain="gui/$(id -u)"
     launchctl enable "$domain/$label" || return 1
     if ! launchctl print "$domain/$label" >/dev/null 2>&1; then
