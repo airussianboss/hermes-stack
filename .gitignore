@@ -1,0 +1,22 @@
+# OS
+.DS_Store
+Thumbs.db
+desktop.ini
+
+# Editors
+.vscode/
+.idea/
+*.swp
+*~
+
+# Logs / local artifacts
+*.log
+*.tmp
+.env
+env/
+venv/
+.venv/
+
+# Shell / PowerShell caches
+__pycache__/
+*.py[cod]
