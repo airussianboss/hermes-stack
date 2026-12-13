@@ -16,7 +16,7 @@
 #>
 [CmdletBinding()]
 param(
-    [string]$Only = 'all',
+    [string[]]$Only = 'all',
     [switch]$NoWebUI,
     [switch]$SkipWebUIStart,
     [switch]$Force,
@@ -33,7 +33,7 @@ try {
 $script:RepoRaw = 'https://raw.githubusercontent.com/airussianboss/hermes-stack/main'
 $script:Results = New-Object System.Collections.ArrayList
 $script:Failed = 0
-$script:Wanted = @($Only -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
+$script:Wanted = @(($Only -join ',') -split ',' | ForEach-Object { $_.Trim().ToLowerInvariant() } | Where-Object { $_ })
 
 # ---------------------------------------------------------------------------
 # Output helpers
